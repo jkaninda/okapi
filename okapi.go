@@ -893,6 +893,13 @@ func (r *responseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	return hj.Hijack()
 }
 
+// Unwrap returns the underlying http.ResponseWriter. It lets
+// http.ResponseController reach features okapi does not wrap itself, such as
+// SetReadDeadline, SetWriteDeadline and EnableFullDuplex.
+func (r *responseWriter) Unwrap() http.ResponseWriter {
+	return r.writer
+}
+
 func (r *responseWriter) Push(target string, opts *http.PushOptions) error {
 	if pusher, ok := r.writer.(http.Pusher); ok {
 		return pusher.Push(target, opts)

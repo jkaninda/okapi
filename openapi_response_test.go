@@ -25,6 +25,7 @@
 package okapi
 
 import (
+	"net/http"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -141,4 +142,41 @@ func TestOpenAPIHeaderOnlyResponse(t *testing.T) {
 	require.NotNil(t, resp)
 	assert.Contains(t, resp.Value.Headers, "Location")
 	assert.Nil(t, resp.Value.Content)
+}
+
+type responseStatusCreated struct {
+	Status int `json:"-"`
+	Body   responseDocBook
+}
+
+type responseStatusWithHeader struct {
+	Location string `header:"Location"`
+	Body     responseDocBook
+}
+
+func TestRouteDefinitionDefaultStatus(t *testing.T) {
+	o := newSpecTestApp("Response status")
+	RegisterRoutes(o, []RouteDefinition{
+		{Method: http.MethodPost, Path: "/books", Handler: anyHandler, Response: &responseDocBook{}, DefaultStatus: http.StatusCreated},
+		{Method: http.MethodPost, Path: "/accepted", Handler: anyHandler, Response: &responseStatusCreated{Status: http.StatusAccepted}, DefaultStatus: http.StatusCreated},
+		{Method: http.MethodPost, Path: "/located", Handler: anyHandler, Response: &responseStatusWithHeader{}, DefaultStatus: http.StatusCreated},
+		{Method: http.MethodGet, Path: "/book", Handler: anyHandler, Response: &responseDocBook{}},
+	})
+	o.buildOpenAPISpec()
+	paths := o.openapiSpec.Paths
+
+	books := paths.Value("/books").Post.Responses
+	assert.NotNil(t, books.Value("201"))
+	assert.Nil(t, books.Value("200"), "the fallback replaces 200")
+
+	accepted := paths.Value("/accepted").Post.Responses
+	assert.NotNil(t, accepted.Value("202"), "a Status set on the struct wins")
+	assert.Nil(t, accepted.Value("201"))
+
+	located := paths.Value("/located").Post.Responses.Value("201")
+	require.NotNil(t, located)
+	assert.Contains(t, located.Value.Headers, "Location", "headers follow the fallback status")
+	assert.NotNil(t, located.Value.Content.Get(constJSON))
+
+	assert.NotNil(t, paths.Value("/book").Get.Responses.Value("200"))
 }

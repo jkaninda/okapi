@@ -25,6 +25,7 @@
 package okapi
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -38,6 +39,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -354,6 +357,8 @@ type SchemaInfo struct {
 	Schema   *openapi3.SchemaRef
 	TypeName string
 	Package  string
+	// baseName is the name a generated component was given before it was made unique.
+	baseName string
 }
 
 // Doc creates and returns a new DocBuilder instance for chaining documentation options.
@@ -1013,6 +1018,15 @@ func Response(v any) RouteOption {
 	}
 }
 
+// responseAt registers v as Response does, under status when v sets no Status.
+func responseAt(status int, v any) RouteOption {
+	return func(r *Route) {
+		if v != nil {
+			r.generateResponseSchemaAt(v, status)
+		}
+	}
+}
+
 // WithIO registers both request and response schemas for a route in one call.
 // It is a convenience helper that combines Request and Response.
 func WithIO(req any, res any) RouteOption {
@@ -1114,6 +1128,7 @@ func (o *Okapi) buildSpecs() (spec30, spec31 *openapi3.T) {
 		spec.Components.Schemas[name] = sinfo.Schema
 	}
 
+	summaryIDs := make(map[*openapi3.Operation]string)
 	// Process all registered routes
 	for _, r := range o.routes {
 		// If route is disabled ignore it
@@ -1124,10 +1139,12 @@ func (o *Okapi) buildSpecs() (spec30, spec31 *openapi3.T) {
 		if len(r.pathParams) == 0 {
 			docAutoPathParams()(r)
 		}
-		if len(r.operationId) == 0 {
-			if len(r.summary) != 0 {
-				r.operationId = goutils.Slug(r.summary)
+		build := func() *openapi3.Operation {
+			op := o.buildOperation(spec, r, schemaRegistry)
+			if op.OperationID == "" && r.summary != "" {
+				summaryIDs[op] = goutils.Slug(r.summary)
 			}
+			return op
 		}
 		item := spec.Paths.Value(r.Path)
 		if item == nil {
@@ -1136,12 +1153,10 @@ func (o *Okapi) buildSpecs() (spec30, spec31 *openapi3.T) {
 
 		var added bool
 		if r.Method == njia.MethodAny {
-			added = setAnyMethodOperations(item, func() *openapi3.Operation {
-				return o.buildOperation(spec, r, schemaRegistry)
-			})
+			added = setAnyMethodOperations(item, build, summaryIDs)
 		} else {
 			// Assign operation to correct HTTP verb
-			added = setOperation(item, r.Method, o.buildOperation(spec, r, schemaRegistry))
+			added = setOperation(item, r.Method, build())
 		}
 		// Never document a path without operations
 		if added {
@@ -1149,10 +1164,11 @@ func (o *Okapi) buildSpecs() (spec30, spec31 *openapi3.T) {
 		}
 	}
 
-	setDefaultOperationIDs(spec)
+	setDefaultOperationIDs(spec, summaryIDs)
 
 	// Point references to recursive types at their components
 	o.resolveRecursiveRefs(spec, schemaRegistry)
+	o.qualifyComponentNames(spec, schemaRegistry)
 
 	spec.Tags = o.collectRootTags()
 
@@ -1210,9 +1226,10 @@ func validateSpec(spec *openapi3.T) error {
 }
 
 // setDefaultOperationIDs gives every operation of spec without an operationId
-// one derived from its method and path, such as get-books-id, made unique
-// with a numeric suffix. Declared operationIds are left as they are.
-func setDefaultOperationIDs(spec *openapi3.T) {
+// one derived from its summary (as listed in summaryIDs) or else from its
+// method and path, such as get-books-id, made unique with a numeric suffix.
+// Declared operationIds are left as they are.
+func setDefaultOperationIDs(spec *openapi3.T, summaryIDs map[*openapi3.Operation]string) {
 	type operation struct {
 		method, path string
 		op           *openapi3.Operation
@@ -1237,7 +1254,10 @@ func setDefaultOperationIDs(spec *openapi3.T) {
 		if o.op.OperationID != "" {
 			continue
 		}
-		base := goutils.Slug(strings.ToLower(o.method) + " " + o.path)
+		base, ok := summaryIDs[o.op]
+		if !ok {
+			base = goutils.Slug(strings.ToLower(o.method) + " " + o.path)
+		}
 		id := base
 		for n := 2; used[id]; n++ {
 			id = fmt.Sprintf("%s-%d", base, n)
@@ -1443,6 +1463,7 @@ func (o *Okapi) deriveSpec30(base *openapi3.T) *openapi3.T {
 		return base
 	}
 	stripConstMarkers(spec)
+	stripGoTypeMarkers(spec)
 	return spec
 }
 
@@ -1487,6 +1508,7 @@ func (o *Okapi) deriveSpec31(base *openapi3.T) *openapi3.T {
 
 	// Convert every schema in the document to OpenAPI 3.1 / JSON Schema 2020-12.
 	transformSpecTo31(clone)
+	stripGoTypeMarkers(clone)
 	return clone
 }
 
@@ -1518,7 +1540,7 @@ func (o *Okapi) buildWebhooks(spec *openapi3.T) {
 		if r.Method == njia.MethodAny {
 			setAnyMethodOperations(item, func() *openapi3.Operation {
 				return o.buildOperation(spec, r, registry)
-			})
+			}, nil)
 			continue
 		}
 		op := o.buildOperation(spec, r, registry)
@@ -1563,7 +1585,7 @@ func setOperation(item *openapi3.PathItem, method string, op *openapi3.Operation
 // router prefers the explicit route too; an explicit route documented later
 // replaces the operation. The method is appended to operation IDs so they stay
 // unique. It reports whether an operation was added.
-func setAnyMethodOperations(item *openapi3.PathItem, build func() *openapi3.Operation) bool {
+func setAnyMethodOperations(item *openapi3.PathItem, build func() *openapi3.Operation, summaryIDs map[*openapi3.Operation]string) bool {
 	added := false
 	for _, method := range anyRouteMethods {
 		if item.GetOperation(method) != nil {
@@ -1572,6 +1594,9 @@ func setAnyMethodOperations(item *openapi3.PathItem, build func() *openapi3.Oper
 		op := build()
 		if op.OperationID != "" {
 			op.OperationID = fmt.Sprintf("%s-%s", op.OperationID, strings.ToLower(method))
+		}
+		if base, ok := summaryIDs[op]; ok {
+			summaryIDs[op] = fmt.Sprintf("%s-%s", base, strings.ToLower(method))
 		}
 		setOperation(item, method, op)
 		added = true
@@ -1810,6 +1835,15 @@ func (o *Okapi) getOrCreateSchemaComponent(schema *openapi3.SchemaRef,
 		return schema
 	}
 
+	// A struct schema depends only on its Go type, whichever unrolling of a recursive type it is.
+	if m, ok := goTypeOf(schema.Value); ok {
+		for componentName, schemaInfo := range registry {
+			if other, ok := goTypeOf(schemaInfo.Schema.Value); ok && other.ID == m.ID {
+				return &openapi3.SchemaRef{Ref: fmt.Sprintf("#/components/schemas/%s", componentName)}
+			}
+		}
+	}
+
 	// Try to find existing schema info in registry by comparing schema structure
 	for componentName, schemaInfo := range registry {
 		if o.schemasEqual(schema, schemaInfo.Schema) {
@@ -1832,6 +1866,7 @@ func (o *Okapi) getOrCreateSchemaComponent(schema *openapi3.SchemaRef,
 	schemaInfo := &SchemaInfo{
 		Schema:   schema,
 		TypeName: schema.Value.Title,
+		baseName: originalName,
 	}
 	registry[componentName] = schemaInfo
 	components[componentName] = schema
@@ -1841,6 +1876,138 @@ func (o *Okapi) getOrCreateSchemaComponent(schema *openapi3.SchemaRef,
 }
 
 const extOkapiRecursiveRef = "x-okapi-recursive-ref"
+
+// extOkapiGoType holds a struct schema's goTypeMarker until the documents are derived.
+const extOkapiGoType = "x-okapi-go-type"
+
+// goTypeMarker identifies the Go type a struct schema documents. ID is exact, so a
+// schema of the type is the same whichever route or recursion reached it; Name is
+// the qualifiedSchemaTypeName its component takes when another type shares its name.
+type goTypeMarker struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+func goTypeOf(s *openapi3.Schema) (goTypeMarker, bool) {
+	if s == nil {
+		return goTypeMarker{}, false
+	}
+	m, ok := s.Extensions[extOkapiGoType].(goTypeMarker)
+	return m, ok
+}
+
+// copySchema is a shallow copy of s with its own extensions, so keywords set on it stay off s.
+func copySchema(s *openapi3.Schema) *openapi3.Schema {
+	c := *s
+	if s.Extensions != nil {
+		c.Extensions = make(map[string]any, len(s.Extensions))
+		for k, v := range s.Extensions {
+			c.Extensions[k] = v
+		}
+	}
+	return &c
+}
+
+// markGoType records t on schema; kind tells apart the schemas of one type that
+// document different fields, such as its form fields.
+func markGoType(schema *openapi3.Schema, t reflect.Type, kind string) {
+	if schema.Extensions == nil {
+		schema.Extensions = make(map[string]any)
+	}
+	schema.Extensions[extOkapiGoType] = goTypeMarker{ID: typeID(t) + kind, Name: qualifiedSchemaTypeName(t)}
+}
+
+var (
+	typeIDs    sync.Map
+	nextTypeID atomic.Int64
+)
+
+// typeID is unique per reflect.Type: function-local types share their package and name.
+func typeID(t reflect.Type) string {
+	if id, ok := typeIDs.Load(t); ok {
+		return id.(string)
+	}
+	id, _ := typeIDs.LoadOrStore(t, fmt.Sprintf("%s.%s#%d", t.PkgPath(), t.Name(), nextTypeID.Add(1)))
+	return id.(string)
+}
+
+func stripGoTypeMarkers(spec *openapi3.T) {
+	walkAllSchemas(spec, func(s *openapi3.Schema) {
+		delete(s.Extensions, extOkapiGoType)
+		if len(s.Extensions) == 0 {
+			s.Extensions = nil
+		}
+	})
+}
+
+// qualifyComponentNames renames every generated component whose name is shared,
+// before being made unique, by another component of a different Go type to its
+// package-qualified name, so that no name depends on which was registered first.
+// A component keeps its numbered name when its qualified name is taken too.
+func (o *Okapi) qualifyComponentNames(spec *openapi3.T, registry map[string]*SchemaInfo) {
+	groups := make(map[string][]string)
+	for name, info := range registry {
+		if info.baseName != "" {
+			groups[info.baseName] = append(groups[info.baseName], name)
+		}
+	}
+	taken := make(map[string]bool, len(spec.Components.Schemas))
+	for name := range spec.Components.Schemas {
+		taken[name] = true
+	}
+	renames := make(map[string]string)
+	bases := make([]string, 0, len(groups))
+	for base := range groups {
+		bases = append(bases, base)
+	}
+	sort.Strings(bases)
+	for _, base := range bases {
+		names := groups[base]
+		if len(names) < 2 {
+			continue
+		}
+		sort.Strings(names)
+		qualified := make(map[string]string, len(names))
+		count := make(map[string]int)
+		for _, name := range names {
+			m, _ := goTypeOf(registry[name].Schema.Value)
+			q := m.Name
+			if q != "" {
+				q = o.sanitizeComponentName(q)
+			}
+			qualified[name] = q
+			count[q]++
+		}
+		for _, name := range names {
+			q := qualified[name]
+			if q == "" || count[q] > 1 || (q != name && taken[q]) {
+				continue
+			}
+			delete(taken, name)
+			taken[q] = true
+			renames[name] = q
+		}
+	}
+	if len(renames) == 0 {
+		return
+	}
+	const prefix = "#/components/schemas/"
+	walkAllSchemaRefs(spec, func(ref *openapi3.SchemaRef) {
+		if name, ok := strings.CutPrefix(ref.Ref, prefix); ok {
+			if q, ok := renames[name]; ok {
+				ref.Ref = prefix + q
+			}
+		}
+	})
+	moved := make(openapi3.Schemas, len(renames))
+	for name, q := range renames {
+		moved[q] = spec.Components.Schemas[name]
+		delete(spec.Components.Schemas, name)
+	}
+	for q, ref := range moved {
+		spec.Components.Schemas[q] = ref
+	}
+}
 
 func newRecursiveRef(t reflect.Type, target *openapi3.Schema) *openapi3.SchemaRef {
 	return &openapi3.SchemaRef{
@@ -1904,14 +2071,16 @@ func (o *Okapi) schemasEqual(a, b *openapi3.SchemaRef) bool {
 		return false
 	}
 
-	// Simple structural comparison - you might want to make this more sophisticated
 	for name := range a.Value.Properties {
 		if _, exists := b.Value.Properties[name]; !exists {
 			return false
 		}
 	}
 
-	return true
+	// Same-named types, or one generic over T and over []T, agree on everything above.
+	ja, errA := json.Marshal(a.Value)
+	jb, errB := json.Marshal(b.Value)
+	return errA == nil && errB == nil && bytes.Equal(ja, jb)
 }
 
 // generateComponentName generates a meaningful name for a schema component
@@ -2047,19 +2216,104 @@ func providedSchema(t reflect.Type) *openapi3.Schema {
 }
 
 // schemaTypeName returns the name a schema of type t is titled and registered
-// under. A generic instantiation such as ResponseDto[pkg.Book] is named after
-// its type and its arguments without their packages: ResponseDtoBook.
+// under. A generic instantiation is named after its type and its arguments
+// without their packages, a slice or array argument ending in List:
+// ResponseDto[pkg.Book] is ResponseDtoBook, ResponseDto[[]*pkg.Book] is
+// ResponseDtoBookList and ResponseDto[map[string]pkg.Book] is
+// ResponseDtoMapStringBook.
 func schemaTypeName(t reflect.Type) string {
 	name := t.Name()
 	open := strings.IndexByte(name, '[')
-	if open < 0 {
+	if open < 0 || !strings.HasSuffix(name, "]") {
 		return name
 	}
-	// Drop the import path of each type argument
-	args := qualifiedTypeRe.ReplaceAllString(name[open:], "")
+	return name[:open] + typeArgsName(name[open+1:len(name)-1], false)
+}
+
+// qualifiedSchemaTypeName is schemaTypeName with package names kept, the name a
+// component takes when another type shares its schemaTypeName: recovery.Status
+// is RecoveryStatus and dto.Response[recovery.Status] is ResponseRecoveryStatus.
+func qualifiedSchemaTypeName(t reflect.Type) string {
+	name := t.Name()
+	open := strings.IndexByte(name, '[')
+	if open < 0 || !strings.HasSuffix(name, "]") {
+		return packageName(t.PkgPath()) + identName(name, false)
+	}
+	return name[:open] + typeArgsName(name[open+1:len(name)-1], true)
+}
+
+func packageName(path string) string {
+	name := path[strings.LastIndexByte(path, '/')+1:]
+	return identName(name, false)
+}
+
+func typeArgsName(args string, qualify bool) string {
 	var b strings.Builder
-	b.WriteString(name[:open])
-	for _, part := range nonIdentRe.Split(args, -1) {
+	depth, start := 0, 0
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case '[':
+			depth++
+		case ']':
+			depth--
+		case ',':
+			if depth == 0 {
+				b.WriteString(typeExprName(args[start:i], qualify))
+				start = i + 1
+			}
+		}
+	}
+	b.WriteString(typeExprName(args[start:], qualify))
+	return b.String()
+}
+
+// typeExprName names a type as reflect spells it, such as []*github.com/a/pkg.Book.
+func typeExprName(expr string, qualify bool) string {
+	expr = strings.TrimSpace(expr)
+	switch {
+	case strings.HasPrefix(expr, "*"):
+		return typeExprName(expr[1:], qualify)
+	case strings.HasPrefix(expr, "map["):
+		if end := closingBracket(expr, 3); end > 0 {
+			return "Map" + typeExprName(expr[4:end], qualify) + typeExprName(expr[end+1:], qualify)
+		}
+	case strings.HasPrefix(expr, "["):
+		if end := closingBracket(expr, 0); end > 0 {
+			return typeExprName(expr[end+1:], qualify) + "List"
+		}
+	}
+	if open := strings.IndexByte(expr, '['); open > 0 && strings.HasSuffix(expr, "]") {
+		return identName(expr[:open], qualify) + typeArgsName(expr[open+1:len(expr)-1], qualify)
+	}
+	return identName(expr, qualify)
+}
+
+// closingBracket returns the index of the bracket matching the one at open, or -1.
+func closingBracket(s string, open int) int {
+	depth := 0
+	for i := open; i < len(s); i++ {
+		switch s[i] {
+		case '[':
+			depth++
+		case ']':
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+// identName names an identifier such as github.com/a/pkg.Book: Book, or PkgBook with qualify.
+func identName(ident string, qualify bool) string {
+	if qualify {
+		if dot := strings.LastIndexByte(ident, '.'); dot > 0 {
+			return packageName(ident[:dot]) + identName(ident[dot+1:], false)
+		}
+	}
+	var b strings.Builder
+	for _, part := range nonIdentRe.Split(qualifiedTypeRe.ReplaceAllString(ident, ""), -1) {
 		if part != "" {
 			b.WriteString(strings.ToUpper(part[:1]) + part[1:])
 		}
@@ -2200,6 +2454,7 @@ func structSchemaWithFields(t reflect.Type, inProgress map[reflect.Type]*openapi
 	schema := openapi3.NewObjectSchema()
 	if t.Name() != "" {
 		schema.Title = schemaTypeName(t)
+		markGoType(schema, t, "")
 		// Anonymous structs cannot refer to themselves, so only named ones are tracked
 		inProgress[t] = schema
 		defer delete(inProgress, t)
@@ -2283,6 +2538,11 @@ func structFieldMembers(field reflect.StructField, i int, inProgress map[reflect
 
 	// Create schema for the field type
 	fieldSchema := typeToSchemaWithInfo(fieldType, inProgress)
+	if fieldSchema.Ref == "" && fieldSchema.Value != nil && fieldSchema.Value.Title != "" {
+		// A named struct's schema is also the target its recursive references become a component
+		// of, so the field's own keywords go on a copy.
+		fieldSchema = openapi3.NewSchemaRef("", copySchema(fieldSchema.Value))
+	}
 	if fieldSchema.Ref != "" {
 		// A reference cannot carry sibling keywords in OpenAPI 3.0, so the
 		// field's own keywords (nullable, description, ...) go on a wrapper.
@@ -3118,6 +3378,7 @@ func (r *Route) setRequestBody(v any) {
 func formSchema(t reflect.Type, skipParams bool) (*openapi3.SchemaRef, []string) {
 	schema := openapi3.NewObjectSchema()
 	schema.Title = schemaTypeName(t)
+	markGoType(schema, t, fmt.Sprintf("#form,skipParams=%t", skipParams))
 	hasFile := false
 	for i := 0; i < t.NumField(); i++ {
 		field := t.Field(i)
@@ -3202,16 +3463,25 @@ func (r *Route) processFields(v reflect.Value, t reflect.Type, isRequest bool, s
 
 // getResponseStatus extracts the HTTP status code from response struct
 func getResponseStatus(v reflect.Value) int {
+	return responseStatusOr(v, defaultStatus)
+}
+
+func responseStatusOr(v reflect.Value, fallback int) int {
 	if statusField := v.FieldByName("Status"); statusField.IsValid() && statusField.Kind() == reflect.Int && int(statusField.Int()) > 0 {
 		return int(statusField.Int())
 	}
-	return defaultStatus
+	return fallback
 }
 
 func (r *Route) generateResponseSchema(input any) {
+	r.generateResponseSchemaAt(input, defaultStatus)
+}
+
+// generateResponseSchemaAt documents input under fallback when its struct sets no Status.
+func (r *Route) generateResponseSchemaAt(input any, fallback int) {
 	v := normalizeToStructPointer(input, "response")
 	t := v.Type()
-	status := getResponseStatus(v)
+	status := responseStatusOr(v, fallback)
 
 	// A description on the Status field describes the response
 	if sf, ok := t.FieldByName("Status"); ok {

@@ -294,3 +294,40 @@ func TestOpenAPIAnyRoute(t *testing.T) {
 	assert.Len(t, webhook.Operations(), len(anyMethods))
 	assert.Equal(t, "anyEvent-put", webhook.Put.OperationID)
 }
+
+type recStack struct {
+	Name   string    `json:"name"`
+	Apps   []recApp  `json:"apps"`
+	Parent *recStack `json:"parent" description:"The stack this one was forked from"`
+}
+
+type recApp struct {
+	Name  string    `json:"name"`
+	Stack *recStack `json:"stack"`
+}
+
+func TestRecursiveTypesAreOneComponentEach(t *testing.T) {
+	o := newSpecTestApp("Mutually recursive")
+	o.Get("/app", anyHandler, DocResponse(recApp{}))
+	o.Get("/stack", anyHandler, DocResponse(recStack{}))
+	o.Get("/apps", anyHandler, DocResponse(dxEnvelope[[]recApp]{}))
+	o.Get("/stack-envelope", anyHandler, DocResponse(dxEnvelope[recStack]{}))
+	require.NoError(t, o.ValidateOpenAPI())
+	o.buildOpenAPISpec()
+
+	schemas := o.openapiSpec.Components.Schemas
+	names := make([]string, 0, len(schemas))
+	for name := range schemas {
+		names = append(names, name)
+	}
+	assert.ElementsMatch(t, []string{"recApp", "recStack", "dxEnvelopeRecAppList", "dxEnvelopeRecStack"}, names,
+		"a type reached through different routes and recursions is one component")
+
+	stack := schemas["recStack"].Value
+	assert.False(t, stack.Nullable, "a pointer field's nullable stays on the field")
+	assert.Empty(t, stack.Description, "a field's description stays on the field")
+	parent := stack.Properties["parent"].Value
+	assert.True(t, parent.Nullable)
+	assert.Equal(t, "The stack this one was forked from", parent.Description)
+	assert.Equal(t, "#/components/schemas/recStack", parent.AllOf[0].Ref)
+}

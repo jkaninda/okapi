@@ -84,6 +84,10 @@ Pass the status code — as above — whenever the operation answers with someth
 else; `okapi.DocResponse(&models.Book{})` next to a `201` handler would document
 `200`.
 
+With `Response`, set `DefaultStatus` instead: `Response: &models.Book{}` with
+`DefaultStatus: http.StatusCreated` documents the **201** response. A `Status`
+field set on the response struct still takes precedence.
+
 ---
 
 ## OpenAPI & Documentation Fields
@@ -98,6 +102,7 @@ Each `RouteDefinition` can directly enrich your OpenAPI documentation:
 | `Tags`        | Tags used to group the operation.                                |
 | `Request`     | Request body and parameter schema for OpenAPI documentation.     |
 | `Response`    | Default success response schema (status `200`).                  |
+| `DefaultStatus` | Status `Response` is documented under when its struct sets no `Status` (default `200`). |
 | `Security`    | Security requirements (e.g. Bearer, API Key, OAuth2).            |
 | `Options`     | Advanced documentation and behavior using `RouteOption` helpers. |
 | `Middlewares` | Middlewares applied to this route only.                          |

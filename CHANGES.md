@@ -1,6 +1,6 @@
 # Changes
 
-## Unreleased
+## v1.2.2 - 2026-12-14
 
 ### Fixes
 
@@ -24,6 +24,11 @@
 - **Operation ids derived from a summary are made unique.** Two routes with the same
   summary, such as one route group mounted under two prefixes, got the same id and
   failed `ValidateOpenAPI`; the second now ends in `-2`, as path-derived ids do.
+- **`http.ResponseController` works on Okapi's response writer.** The writer had no
+  `Unwrap` method, so `SetReadDeadline`, `SetWriteDeadline` and `EnableFullDuplex`
+  returned `http.ErrNotSupported`, and a handler could not extend the server's
+  `WriteTimeout` for a long response such as SSE or a large download. It now
+  unwraps to the underlying writer.
 
 ### Features
 

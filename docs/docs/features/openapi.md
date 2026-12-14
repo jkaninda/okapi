@@ -512,7 +512,13 @@ A few things worth knowing about how schemas are derived from your Go types:
   request or response is registered as a component and referenced, instead of
   being expanded forever.
 - **Generic types are named after their arguments.** `Page[models.Book]` is
-  registered as the `PageBook` component, without the package path.
+  registered as the `PageBook` component, without the package path. A slice or
+  array argument ends in `List`: `Page[[]models.Book]` is `PageBookList`.
+  Types that share a name, such as `recovery.Status` and `cluster.Status`, are
+  all registered under their package-qualified name (`RecoveryStatus`,
+  `ClusterStatus`; `Response[recovery.Status]` is `ResponseRecoveryStatus`),
+  whatever order the routes are registered in. A numeric suffix is used only
+  when the qualified names clash too.
 - **A type can describe its own schema** by implementing `okapi.SchemaProvider`,
   for a decimal, a custom UUID or a `oneOf` union. Field tags still apply on top:
 

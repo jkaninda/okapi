@@ -1,5 +1,36 @@
 # Changes
 
+## Unreleased
+
+### Fixes
+
+- **Generic schemas over a slice no longer share a component with the element's.**
+  `Response[[]Book]` was named `ResponseBook`, like `Response[Book]`, and the two
+  were merged, so one of the operations documented the wrong `data`. A slice or
+  array type argument now ends in `List`: `ResponseBookList`.
+- **Components are merged only when their schemas are identical.** Two schemas with
+  the same title and property names, such as same-named types from different
+  packages, were merged even when their property types differed.
+
+- **Types that share a name are registered under package-qualified names.** Two
+  `Status` types from different packages were named `Status` and `Status1` in
+  registration order; both are now qualified (`RecoveryStatus`, `ClusterStatus`,
+  `ResponseRecoveryStatus` for a generic argument), so names are stable.
+- **A recursive type is one component.** A pointer field's `nullable` and a field's
+  `description` were written onto the referenced struct's shared schema, and each
+  route or recursion that reached a recursive type registered its own copy
+  (`Stack`, `Stack1`, `Stack2`, one of them nullable). Field keywords now stay on the
+  field, and a struct type is registered once.
+- **Operation ids derived from a summary are made unique.** Two routes with the same
+  summary, such as one route group mounted under two prefixes, got the same id and
+  failed `ValidateOpenAPI`; the second now ends in `-2`, as path-derived ids do.
+
+### Features
+
+- **`RouteDefinition.DefaultStatus`** sets the status `Response` is documented
+  under when its struct sets no `Status`, so a create route can document `201`
+  without `DocResponse`.
+
 ## v1.2.0 - 2026-10-26
 
 ### Breaking Changes

@@ -97,6 +97,9 @@ type RouteDefinition struct {
 	//       Response: &BookResponse{},
 	//   }
 	Response any
+	// DefaultStatus is the status Response is documented under when its struct sets no
+	// Status field, as a Body-form response does: 201 for a create route, for example. Default 200. // Optional
+	DefaultStatus int
 	// Security defines the security requirements for the route, such as authentication schemes // Optional
 	// It can be also applied at Group level.
 	Security []map[string][]string
@@ -239,7 +242,11 @@ func (r *RouteDefinition) attachDocOptions() {
 		r.Options = append(r.Options, Request(r.Request))
 	}
 	if r.Response != nil {
-		r.Options = append(r.Options, Response(r.Response))
+		if r.DefaultStatus > 0 {
+			r.Options = append(r.Options, responseAt(r.DefaultStatus, r.Response))
+		} else {
+			r.Options = append(r.Options, Response(r.Response))
+		}
 	}
 	if r.Summary != "" {
 		r.Options = append(r.Options, Summary(r.Summary))

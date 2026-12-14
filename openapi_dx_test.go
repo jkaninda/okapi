@@ -26,9 +26,13 @@ package okapi
 
 import (
 	"net/http"
+	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/getkin/kin-openapi/openapi3"
+	"github.com/jkaninda/okapi/internal/schematest/alpha"
+	"github.com/jkaninda/okapi/internal/schematest/beta"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -256,4 +260,172 @@ func TestDocSummaryAndDocHide(t *testing.T) {
 
 	assert.Equal(t, "List books", o.openapiSpec.Paths.Value("/books").Get.Summary)
 	assert.Nil(t, o.openapiSpec.Paths.Value("/hidden"))
+}
+
+type dxEnvelope[T any] struct {
+	Success bool `json:"success"`
+	Data    T    `json:"data"`
+}
+
+func componentOf(t *testing.T, o *Okapi, path string, status string) *openapi3.Schema {
+	t.Helper()
+	ref := o.openapiSpec.Paths.Value(path).Get.Responses.Value(status).Value.Content.Get(constJSON).Schema
+	require.NotEmpty(t, ref.Ref, path)
+	name := strings.TrimPrefix(ref.Ref, "#/components/schemas/")
+	return o.openapiSpec.Components.Schemas[name].Value
+}
+
+func TestGenericSchemaNamesKeepSliceAndArgument(t *testing.T) {
+	o := newSpecTestApp("Envelopes")
+	o.Get("/book", anyHandler, DocResponse(dxEnvelope[responseDocBook]{}))
+	o.Get("/books", anyHandler, DocResponse(dxEnvelope[[]responseDocBook]{}))
+	o.Get("/book-ptr", anyHandler, DocResponse(dxEnvelope[*responseDocBook]{}))
+	o.Get("/count", anyHandler, DocResponse(dxEnvelope[int]{}))
+	o.Get("/label", anyHandler, DocResponse(dxEnvelope[string]{}))
+	o.buildOpenAPISpec()
+
+	schemas := o.openapiSpec.Components.Schemas
+	assert.Contains(t, schemas, "dxEnvelopeResponseDocBook")
+	assert.Contains(t, schemas, "dxEnvelopeResponseDocBookList")
+
+	one := componentOf(t, o, "/book", "200")
+	many := componentOf(t, o, "/books", "200")
+	assert.True(t, one.Properties["data"].Value.Type.Is("object"), "a single book is an object")
+	assert.True(t, many.Properties["data"].Value.Type.Is("array"), "a list of books is an array")
+	ptr := componentOf(t, o, "/book-ptr", "200").Properties["data"].Value
+	assert.True(t, ptr.Type.Is("object"))
+	assert.True(t, ptr.Nullable, "a pointer argument documents a nullable data")
+	assert.True(t, componentOf(t, o, "/count", "200").Properties["data"].Value.Type.Is("integer"))
+	assert.True(t, componentOf(t, o, "/label", "200").Properties["data"].Value.Type.Is("string"))
+}
+
+func dxUsageCount() any {
+	type usage struct {
+		Bytes int `json:"bytes"`
+	}
+	return usage{}
+}
+
+func dxUsageLabel() any {
+	type usage struct {
+		Bytes string `json:"bytes"`
+	}
+	return usage{}
+}
+
+func TestSameNamedTypesStayApart(t *testing.T) {
+	o := newSpecTestApp("Same names")
+	o.Get("/a", anyHandler, DocResponse(dxUsageCount()))
+	o.Get("/b", anyHandler, DocResponse(dxUsageLabel()))
+	o.buildOpenAPISpec()
+
+	assert.True(t, componentOf(t, o, "/a", "200").Properties["bytes"].Value.Type.Is("integer"))
+	assert.True(t, componentOf(t, o, "/b", "200").Properties["bytes"].Value.Type.Is("string"), "types that share a name and field names but not field types are separate components")
+}
+
+type dxPair[K any, V any] struct {
+	Key   K `json:"key"`
+	Value V `json:"value"`
+}
+
+func TestSchemaTypeName(t *testing.T) {
+	for _, tc := range []struct {
+		v    any
+		want string
+	}{
+		{responseDocBook{}, "responseDocBook"},
+		{dxEnvelope[responseDocBook]{}, "dxEnvelopeResponseDocBook"},
+		{dxEnvelope[*responseDocBook]{}, "dxEnvelopeResponseDocBook"},
+		{dxEnvelope[[]*responseDocBook]{}, "dxEnvelopeResponseDocBookList"},
+		{dxEnvelope[[3]int]{}, "dxEnvelopeIntList"},
+		{dxEnvelope[[][]string]{}, "dxEnvelopeStringListList"},
+		{dxEnvelope[map[string][]responseDocBook]{}, "dxEnvelopeMapStringResponseDocBookList"},
+		{dxEnvelope[dxPage[responseDocBook]]{}, "dxEnvelopeDxPageResponseDocBook"},
+		{dxEnvelope[[]dxPage[responseDocBook]]{}, "dxEnvelopeDxPageResponseDocBookList"},
+		{dxPair[string, []int]{}, "dxPairStringIntList"},
+	} {
+		assert.Equal(t, tc.want, schemaTypeName(reflect.TypeOf(tc.v)))
+	}
+}
+
+func TestSummaryOperationIDsAreUnique(t *testing.T) {
+	o := newSpecTestApp("Shared summaries")
+	o.Delete("/admin/cluster/agents", anyHandler, Summary("Remove the agents"))
+	o.Delete("/admin/clusters/{id}/agents", anyHandler, Summary("Remove the agents"))
+	o.Get("/agents", anyHandler, Summary("List agents"), OperationId("remove-the-agents-2"))
+	require.NoError(t, o.ValidateOpenAPI())
+	o.buildOpenAPISpec()
+
+	paths := o.openapiSpec.Paths
+	assert.Equal(t, "remove-the-agents", paths.Value("/admin/cluster/agents").Delete.OperationID)
+	assert.Equal(t, "remove-the-agents-3", paths.Value("/admin/clusters/{id}/agents").Delete.OperationID, "declared ids are kept and skipped")
+	assert.Equal(t, "remove-the-agents-2", paths.Value("/agents").Get.OperationID)
+}
+
+func TestSameNamedTypesFromDifferentPackagesArePackageQualified(t *testing.T) {
+	build := func(reverse bool) *Okapi {
+		o := newSpecTestApp("Qualified")
+		routes := []func(){
+			func() { o.Get("/alpha", anyHandler, DocResponse(dxEnvelope[alpha.Status]{})) },
+			func() { o.Get("/beta", anyHandler, DocResponse(dxEnvelope[beta.Status]{})) },
+			func() { o.Get("/alpha-plain", anyHandler, DocResponse(alpha.Status{})) },
+			func() { o.Get("/beta-plain", anyHandler, DocResponse(beta.Status{})) },
+			func() { o.Get("/alpha-again", anyHandler, DocResponse(dxEnvelope[alpha.Status]{})) },
+			func() { o.Get("/book", anyHandler, DocResponse(dxEnvelope[responseDocBook]{})) },
+		}
+		if reverse {
+			for i := len(routes) - 1; i >= 0; i-- {
+				routes[i]()
+			}
+		} else {
+			for _, add := range routes {
+				add()
+			}
+		}
+		require.NoError(t, o.ValidateOpenAPI())
+		o.buildOpenAPISpec()
+		return o
+	}
+
+	for _, reverse := range []bool{false, true} {
+		o := build(reverse)
+		schemas := o.openapiSpec.Components.Schemas
+		names := make([]string, 0, len(schemas))
+		for name := range schemas {
+			names = append(names, name)
+		}
+		assert.ElementsMatch(t, []string{"dxEnvelopeAlphaStatus", "dxEnvelopeBetaStatus", "AlphaStatus", "BetaStatus", "dxEnvelopeResponseDocBook"}, names,
+			"every type sharing a name is qualified, whatever the registration order")
+
+		ref := func(path string) string {
+			return o.openapiSpec.Paths.Value(path).Get.Responses.Value("200").Value.Content.Get(constJSON).Schema.Ref
+		}
+		assert.Equal(t, "#/components/schemas/dxEnvelopeAlphaStatus", ref("/alpha"))
+		assert.Equal(t, "#/components/schemas/dxEnvelopeAlphaStatus", ref("/alpha-again"), "the same type is one component")
+		assert.Equal(t, "#/components/schemas/dxEnvelopeBetaStatus", ref("/beta"))
+		assert.Equal(t, "#/components/schemas/BetaStatus", ref("/beta-plain"))
+		assert.Equal(t, "dxEnvelopeStatus", schemas["dxEnvelopeBetaStatus"].Value.Title, "the title stays the type's own name")
+
+		for _, spec := range []*openapi3.T{o.openapiSpec, o.openapiSpec31} {
+			data, err := spec.MarshalJSON()
+			require.NoError(t, err)
+			assert.NotContains(t, string(data), extOkapiGoType)
+		}
+	}
+}
+
+func TestQualifiedSchemaTypeName(t *testing.T) {
+	for _, tc := range []struct {
+		v    any
+		want string
+	}{
+		{alpha.Status{}, "AlphaStatus"},
+		{dxEnvelope[beta.Status]{}, "dxEnvelopeBetaStatus"},
+		{dxEnvelope[[]*beta.Status]{}, "dxEnvelopeBetaStatusList"},
+		{dxEnvelope[map[string]alpha.Status]{}, "dxEnvelopeMapStringAlphaStatus"},
+		{dxPair[alpha.Status, beta.Status]{}, "dxPairAlphaStatusBetaStatus"},
+		{dxEnvelope[int]{}, "dxEnvelopeInt"},
+	} {
+		assert.Equal(t, tc.want, qualifiedSchemaTypeName(reflect.TypeOf(tc.v)))
+	}
 }
